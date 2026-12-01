@@ -1,9 +1,11 @@
-"""Run Stage 1 classical baselines (and later SPD-CrossAttn) with strict chronological splits."""
+"""Run Stage 1 classical baselines and train/evaluate SPD-CrossAttn."""
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
+
+import numpy as np
 
 from jax_cov_rl.baselines import (
     EvaluationReport,
@@ -16,10 +18,13 @@ from jax_cov_rl.baselines import (
 )
 from jax_cov_rl.config import DataConfig
 from jax_cov_rl.data import CovarianceDataset
+from jax_cov_rl.train_cov import TrainCovConfig, train_spd_crossattn
 
 
-def run_classical_baselines(ds: CovarianceDataset) -> list[EvaluationReport]:
-    """Tune simple classical hyperparams strictly on val split, then evaluate on test split."""
+def run_classical_baselines(
+    ds: CovarianceDataset,
+) -> tuple[list[EvaluationReport], dict[str, np.ndarray]]:
+    """Tune classical hyperparams strictly on val split, then evaluate on test split."""
     val_slice = slice(ds.train_end, ds.val_end)
     test_slice = slice(ds.val_end, ds.num_steps)
     true_val = ds.covariances[val_slice]
@@ -61,23 +66,27 @@ def run_classical_baselines(ds: CovarianceDataset) -> list[EvaluationReport]:
         evaluate_forecasts(f"Ledoit-Wolf (W={best_lw_win})", lw_pred[test_slice], true_test),
         evaluate_forecasts("DCC-GARCH(1,1)", dcc_pred[test_slice], true_test),
     ]
-    return reports
+    preds = {
+        "rolling": rolling_pred,
+        "ewma": ewma_pred,
+        "ledoit_wolf": lw_pred,
+        "dcc_garch": dcc_pred,
+    }
+    return reports, preds
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run Stage 1 covariance forecasting baselines.")
-    parser.add_argument(
-        "--dataset",
-        type=Path,
-        default=DataConfig().dataset_path,
-        help="Path to processed .npz dataset",
-    )
-    parser.add_argument(
-        "--out-table",
-        type=Path,
-        default=Path("results/tables/stage1_baselines.md"),
-        help="Output markdown table path",
-    )
+    parser = argparse.ArgumentParser(description="Run Stage 1 covariance forecasting benchmark.")
+    parser.add_argument("--dataset", type=Path, default=DataConfig().dataset_path)
+    parser.add_argument("--baselines-only", action="store_true", help="Skip SPD-CrossAttn training")
+    parser.add_argument("--epochs", type=int, default=40)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--hidden-dim", type=int, default=64)
+    parser.add_argument("--lookback", type=int, default=24)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--out-table", type=Path, default=Path("results/tables/stage1_results.md"))
+    parser.add_argument("--out-preds", type=Path, default=Path("results/stage1_preds.npz"))
     args = parser.parse_args()
 
     ds = CovarianceDataset.load(args.dataset)
@@ -86,17 +95,41 @@ def main() -> None:
         f"(train={ds.train_end}, val={ds.val_end - ds.train_end}, test={ds.num_steps - ds.val_end})"
     )
 
-    reports = run_classical_baselines(ds)
+    reports, preds = run_classical_baselines(ds)
+
+    if not args.baselines_only:
+        print("\nTraining Stage 1 SPD-CrossAttn...")
+        cfg = TrainCovConfig(
+            lookback=args.lookback,
+            hidden_dim=args.hidden_dim,
+            batch_size=args.batch_size,
+            epochs=args.epochs,
+            lr=args.lr,
+            seed=args.seed,
+        )
+        _, nn_preds, _ = train_spd_crossattn(
+            ds,
+            cfg=cfg,
+            checkpoint_path=Path("results/checkpoints/spd_crossattn.eqx"),
+        )
+        test_slice = slice(ds.val_end, ds.num_steps)
+        reports.append(
+            evaluate_forecasts("SPD-CrossAttn (Ours)", nn_preds[test_slice], ds.covariances[test_slice])
+        )
+        preds["spd_crossattn"] = nn_preds
+
     table = format_markdown_table(reports)
     print("\n=== Stage 1 Out-of-Sample Test Results ===\n")
     print(table)
 
     args.out_table.parent.mkdir(parents=True, exist_ok=True)
     args.out_table.write_text(
-        "# Stage 1 — Out-of-Sample Classical Baselines (Test Split)\n\n" + table + "\n",
+        "# Stage 1 — Out-of-Sample Covariance Forecasting Results (Test Split)\n\n" + table + "\n",
         encoding="utf-8",
     )
-    print(f"\nSaved table to {args.out_table}")
+    args.out_preds.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(args.out_preds, **preds)
+    print(f"\nSaved table to {args.out_table} and forecasts to {args.out_preds}")
 
 
 if __name__ == "__main__":
