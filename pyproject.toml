@@ -21,6 +21,10 @@ dependencies = [
 cuda = [
     "jax[cuda12]>=0.4.30",
 ]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
 
 [build-system]
 requires = ["setuptools>=68"]

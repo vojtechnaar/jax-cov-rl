@@ -1,0 +1,18 @@
+# Core JAX & ML stack (CPU by default; on GPU cluster install jax[cuda12])
+jax>=0.4.30
+equinox>=0.11.7
+optax>=0.2.3
+
+# Numerical, econometrics & data pipeline
+numpy>=1.26
+pandas>=2.2
+scipy>=1.13
+scikit-learn>=1.5
+arch>=7.0
+pyarrow>=17.0
+requests>=2.32
+matplotlib>=3.9
+
+# Dev & testing
+pytest>=8.0
+ruff>=0.6
