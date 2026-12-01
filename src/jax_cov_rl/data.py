@@ -231,73 +231,66 @@ def compute_realized_covariance_dataset(
     num_trades = num_trades.iloc[1:]
     taker_buy_quote = taker_buy_quote.iloc[1:]
 
-    # Group into complete horizon blocks
+    # Group into complete horizon blocks (vectorized via contiguous reshape)
     block_ids = log_ret.index.floor(horizon)
     counts = log_ret.groupby(block_ids).size()
     expected_bars = int(counts.mode().iloc[0])
     valid_blocks = counts[counts == expected_bars].index
+    valid_mask = np.asarray(block_ids.isin(valid_blocks), dtype=bool)
 
     n_blocks = len(valid_blocks)
     n_assets = len(symbols)
     n_features = len(FEATURE_NAMES)
 
-    features = np.zeros((n_blocks, n_assets, n_features), dtype=np.float32)
-    returns = np.zeros((n_blocks, n_assets), dtype=np.float32)
-    covariances = np.zeros((n_blocks, n_assets, n_assets), dtype=np.float32)
+    r_all = log_ret.to_numpy(dtype=np.float64)[valid_mask].reshape(n_blocks, expected_bars, n_assets)
+    h_all = high.to_numpy(dtype=np.float64)[valid_mask].reshape(n_blocks, expected_bars, n_assets)
+    lo_all = low.to_numpy(dtype=np.float64)[valid_mask].reshape(n_blocks, expected_bars, n_assets)
+    qv_all = quote_vol.to_numpy(dtype=np.float64)[valid_mask].reshape(n_blocks, expected_bars, n_assets)
+    tr_all = num_trades.to_numpy(dtype=np.float64)[valid_mask].reshape(n_blocks, expected_bars, n_assets)
+    tb_all = taker_buy_quote.to_numpy(dtype=np.float64)[valid_mask].reshape(n_blocks, expected_bars, n_assets)
 
-    ret_groups = log_ret.groupby(block_ids)
-    high_groups = high.groupby(block_ids)
-    low_groups = low.groupby(block_ids)
-    qvol_groups = quote_vol.groupby(block_ids)
-    trades_groups = num_trades.groupby(block_ids)
-    taker_groups = taker_buy_quote.groupby(block_ids)
-
-    eye = np.eye(n_assets, dtype=np.float64)
+    eye = np.eye(n_assets, dtype=np.float64)[None, :, :]
     parkinson_denom = 4.0 * np.log(2.0)
 
-    for idx, blk in enumerate(valid_blocks):
-        r = ret_groups.get_group(blk).to_numpy(dtype=np.float64)  # (K, N)
-        h = high_groups.get_group(blk).to_numpy(dtype=np.float64)
-        lo = low_groups.get_group(blk).to_numpy(dtype=np.float64)
-        qv = qvol_groups.get_group(blk).to_numpy(dtype=np.float64)
-        tr = trades_groups.get_group(blk).to_numpy(dtype=np.float64)
-        tb = taker_groups.get_group(blk).to_numpy(dtype=np.float64)
+    # Realized covariance: sum_k r_k r_k^T + eps * I  -> (B, N, N)
+    cov_all = np.einsum("bki,bkj->bij", r_all, r_all) + cov_eps * eye
+    cov_all = 0.5 * (cov_all + np.swapaxes(cov_all, -1, -2))
 
-        # Realized covariance: sum_k r_k r_k^T + eps * I
-        cov = r.T @ r + cov_eps * eye
-        cov = 0.5 * (cov + cov.T)
+    diag_var = np.diagonal(cov_all, axis1=-2, axis2=-1)  # (B, N)
+    rvol = np.sqrt(np.maximum(diag_var, cov_eps))
+    corr = cov_all / (rvol[:, :, None] * rvol[:, None, :])
+    corr = np.clip(corr, -1.0, 1.0)
+    avg_corr = (corr.sum(axis=-1) - 1.0) / max(n_assets - 1, 1)
 
-        diag_var = np.diag(cov)
-        rvol = np.sqrt(np.maximum(diag_var, cov_eps))
-        corr = cov / np.outer(rvol, rvol)
-        corr = np.clip(corr, -1.0, 1.0)
-        avg_corr = (corr.sum(axis=1) - 1.0) / max(n_assets - 1, 1)
+    block_ret = r_all.sum(axis=1)  # (B, N)
+    hl_ratio = np.log(np.maximum(h_all, 1e-12) / np.maximum(lo_all, 1e-12))
+    parkinson_vol = np.sqrt(np.maximum(np.sum(hl_ratio**2, axis=1) / parkinson_denom, cov_eps))
 
-        block_ret = r.sum(axis=0)
-        hl_ratio = np.log(np.maximum(h, 1e-12) / np.maximum(lo, 1e-12))
-        parkinson_vol = np.sqrt(np.maximum(np.sum(hl_ratio**2, axis=0) / parkinson_denom, cov_eps))
+    sum_qv = np.sum(qv_all, axis=1)
+    sum_tr = np.sum(tr_all, axis=1)
+    sum_tb = np.sum(tb_all, axis=1)
+    ofi = np.clip((2.0 * sum_tb - sum_qv) / (sum_qv + 1e-12), -1.0, 1.0)
 
-        sum_qv = np.sum(qv, axis=0)
-        sum_tr = np.sum(tr, axis=0)
-        sum_tb = np.sum(tb, axis=0)
-        ofi = (2.0 * sum_tb - sum_qv) / (sum_qv + 1e-12)
-        ofi = np.clip(ofi, -1.0, 1.0)
+    # Cross-asset dispersion: mean cross-sectional std of intraday returns in each block
+    cs_disp = np.mean(np.std(r_all, axis=2), axis=1, keepdims=True)
+    disp_mat = np.broadcast_to(cs_disp, (n_blocks, n_assets))
 
-        # Cross-asset dispersion: mean cross-sectional std of 5m returns in this block
-        cs_disp = float(np.mean(np.std(r, axis=1)))
-        disp_vec = np.full(n_assets, cs_disp, dtype=np.float64)
-
-        covariances[idx] = cov.astype(np.float32)
-        returns[idx] = block_ret.astype(np.float32)
-        features[idx, :, 0] = block_ret
-        features[idx, :, 1] = rvol
-        features[idx, :, 2] = np.log(diag_var + cov_eps)
-        features[idx, :, 3] = parkinson_vol
-        features[idx, :, 4] = np.log1p(np.maximum(sum_qv, 0.0))
-        features[idx, :, 5] = np.log1p(np.maximum(sum_tr, 0.0))
-        features[idx, :, 6] = ofi
-        features[idx, :, 7] = disp_vec
-        features[idx, :, 8] = avg_corr
+    features = np.stack(
+        [
+            block_ret,
+            rvol,
+            np.log(diag_var + cov_eps),
+            parkinson_vol,
+            np.log1p(np.maximum(sum_qv, 0.0)),
+            np.log1p(np.maximum(sum_tr, 0.0)),
+            ofi,
+            disp_mat,
+            avg_corr,
+        ],
+        axis=-1,
+    ).astype(np.float32)
+    returns = block_ret.astype(np.float32)
+    covariances = cov_all.astype(np.float32)
 
     train_end = int(n_blocks * train_frac)
     val_end = int(n_blocks * (train_frac + val_frac))
